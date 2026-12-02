@@ -11,7 +11,11 @@ import { playMetallicClick } from "./audio";
 export default function GalleryRing({ cars, index, onSelect }) {
   const [rot, setRot] = useState(0);
   const rotRef = useRef(0);
-  const radiusRef = useRef(typeof window !== "undefined" && window.innerWidth < 768 ? 300 : 550);
+  // ROUND 5 — radius raised so neighbours can never cover the active
+  // card: at 900px the adjacent centres (30° step) sit ~466px apart,
+  // wider than the 430px card. The fade window (28°) is narrower than
+  // the 30° step, so at rest every neighbour is fully transparent.
+  const radiusRef = useRef(typeof window !== "undefined" && window.innerWidth < 768 ? 520 : 900);
   const [radius, setRadius] = useState(radiusRef.current);
   const touchStartX = useRef(0);
 
@@ -20,7 +24,7 @@ export default function GalleryRing({ cars, index, onSelect }) {
 
   useEffect(() => {
     const onResize = () => {
-      const next = window.innerWidth < 768 ? 300 : 550;
+      const next = window.innerWidth < 768 ? 520 : 900;
       radiusRef.current = next;
       setRadius(next);
     };
@@ -76,7 +80,12 @@ export default function GalleryRing({ cars, index, onSelect }) {
           const angle = ((cardAngle + rot) % 360 + 360) % 360;
           const normalized = angle > 180 ? angle - 360 : angle;
           const abs = Math.abs(normalized);
-          const opacity = abs < 120 ? Math.pow(1 - abs / 120, 2) : 0;
+          // ROUND 5 — fade window (28°) narrower than the 30° step, so
+          // at rest neighbours are opacity 0 + visibility hidden; the
+          // back half is hidden too. No inline zIndex: it cannot order
+          // 3D-transformed elements in a preserve-3d context, and
+          // opacity < 1 flattens cards out of it.
+          const opacity = abs < 28 ? Math.pow(1 - abs / 28, 2) : 0;
           const scale = 1 - (abs / 180) * 0.4;
           const active = i === index;
           return (
@@ -89,7 +98,6 @@ export default function GalleryRing({ cars, index, onSelect }) {
                 transform: `rotateY(${cardAngle}deg) translateZ(${radius}px) scale(${scale.toFixed(3)})`,
                 opacity: opacity < 0.01 ? 0 : opacity,
                 visibility: opacity < 0.01 ? "hidden" : "visible",
-                zIndex: Math.round(180 - abs),
               }}
               onClick={() => select(i)}
               role="button"

@@ -962,6 +962,61 @@
   text-shadow: 0 12px 36px rgba(0, 0, 0, 0.8);
 }
 
+/* ---------------- Garage scroll (Round 5) ----------------
+   Tall section + sticky 100vh stage: scrolling drives the car.
+   The sticky stage's ancestors must never be overflow-x:hidden —
+   the root uses overflow-x:clip, and nothing between the root and
+   here clips horizontally. Mobile degrades to a normal stacked
+   layout (pin off, click-to-change only). */
+
+.ct-garage-scroll {
+  position: relative;
+}
+
+.ct-garage-sticky {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100svh;
+  display: flex;
+  align-items: center;
+  overflow-x: clip;
+}
+
+.ct-garage-sticky .ct-garage-body {
+  width: 100%;
+  padding-bottom: 40px;
+}
+
+.ct-garage-scroll-count {
+  position: absolute;
+  left: 18px;
+  bottom: 12px;
+  font-family: "Bebas Neue", sans-serif;
+  font-size: 16px;
+  letter-spacing: 0.22em;
+  color: var(--ct-gold-bright);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ct-footer-credit {
+  padding: 18px 28px 26px;
+  font-family: "Special Elite", monospace;
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  line-height: 1.7;
+  color: var(--ct-muted);
+  border-top: 1px solid var(--ct-line-soft);
+  text-align: center;
+}
+
+.ct-footer-credit a {
+  color: var(--ct-gold-bright);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 /* ---------------- Garage ---------------- */
 
 .ct-garage-head {
@@ -1861,6 +1916,18 @@
     grid-template-columns: 1fr;
     padding: 0 18px 72px;
   }
+  /* Round 5 scroll garage: pin off on mobile, click-to-change only. */
+  .ct-garage-scroll {
+    height: auto !important;
+  }
+  .ct-garage-sticky {
+    position: static;
+    height: auto;
+    display: block;
+  }
+  .ct-garage-sticky .ct-garage-body {
+    padding-bottom: 72px;
+  }
   .ct-garage-selector {
     flex-direction: row;
     overflow-x: auto;
@@ -1959,12 +2026,10 @@
   pointer-events: none;
 }
 
-.ct-hero-media:has([data-webgl="ok"]) .ct-hero-img,
-.ct-garage-stage:has([data-webgl="ok"]) .ct-garage-img,
-.ct-anatomy-frame:has([data-webgl="ok"]) .ct-anatomy-img,
-.ct-outro-media:has([data-webgl="ok"]) .ct-outro-img {
-  opacity: 0.14;
-}
+/* ROUND 5 — the photo-backdrop dim rule is gone: the photo is now
+   rendered ONLY when WebGL has not reported "ok" (see Chrome.jsx),
+   so there is no photo left to dim and no specificity fight with
+   framer-motion's inline opacity. */
 
 .ct-anatomy-frame .ct-hotspot {
   z-index: 3;
@@ -2082,7 +2147,11 @@
   left: 50%;
   top: 50%;
   translate: -50% -50%;
-  width: min(430px, 74vw);
+  /* ROUND 5 — the 900px radius blows the active card up 2.8x through
+     the 1400px perspective, so the CSS width must be small: 280px
+     renders ~784px (x1.07 active) inside the 920px stage. The old
+     430px rendered 1204px and overflowed both sides. */
+  width: min(280px, 74vw);
   aspect-ratio: 16 / 9;
   transform-style: preserve-3d;
   cursor: pointer;
@@ -2144,7 +2213,7 @@
     height: 400px;
   }
   .ct-ring-card {
-    width: min(300px, 76vw);
+    width: min(240px, 76vw);
   }
   .ct-rain-toggle {
     right: 16px;

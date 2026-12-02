@@ -5,25 +5,30 @@
    useEffect cleans up fully (cancelAnimationFrame, dispose renderer +
    geometries, remove listeners) so page switches never leak or
    double-mount. Pixel ratio is capped at 2, particle counts drop on
-   mobile, and an IntersectionObserver pauses offscreen loops. */
+   mobile, and an IntersectionObserver pauses offscreen loops.
+
+   ROUND 5 — the procedural car is gone. All five canvases render the
+   real "Streamline Coupe" GLB (see three/realCar.js): one shared
+   template, one independent clone per canvas, paint recoloured per
+   car via the named Paint_Silver material. Model axes: metres, +Y up,
+   facing +Z (front = grille end). Length ~4.9m along Z, width ~1.78m
+   along X — so contact shadows are (width, length), not (length,
+   width) as they were for the old X-length procedural car. */
 
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
   applyStudioEnv,
-  buildProceduralCar,
   makeContactShadow,
   makeDust,
   makeFloor,
   makeLightPool,
   makeRain,
   stepRain,
-} from "./carBuilder";
+} from "./studio";
+import { buildRealCar } from "./realCar";
 import { engineUpdate } from "./audio";
-
-/** Era variant from a car's year: pre-1950 = tall-grille vintage. */
-const variantForYear = (year) => (year && year < 1950 ? "vintage" : "sleek");
 
 const isMobile = () =>
   typeof window !== "undefined" && window.innerWidth < 768;
@@ -86,10 +91,16 @@ function disposeScene(scene, renderer) {
  * the offline fallback when WebGL is unavailable.
  * `setup` receives { container, scene, camera, renderer, isMobile } and
  * returns { update(time, dt), dispose } — update runs only while visible.
+ * setup may be async (the real GLB loads asynchronously); the loop starts
+ * as soon as it resolves, and a late resolve after unmount is disposed
+ * immediately. `onStatus` reports "ok" | "offline" so the parent can
+ * render the photo backdrop ONLY as a true offline fallback.
  */
-function ThreeShell({ testId, fallback, className, setup }) {
+function ThreeShell({ testId, fallback, className, setup, onStatus }) {
   const containerRef = useRef(null);
   const [offline, setOffline] = useState(false);
+  const onStatusRef = useRef(onStatus);
+  onStatusRef.current = onStatus;
 
   useEffect(() => {
     const container = containerRef.current;
@@ -106,14 +117,28 @@ function ThreeShell({ testId, fallback, className, setup }) {
     let visible = false;
     let wasVisible = false;
 
+    const markOffline = () => {
+      setOffline(true);
+      container.dataset.webgl = "offline";
+      try {
+        onStatusRef.current?.("offline");
+      } catch (e) {
+        // Ignore.
+      }
+    };
+
     try {
       renderer = createRenderer(container);
       if (!renderer) {
-        setOffline(true);
-        container.dataset.webgl = "offline";
+        markOffline();
         return undefined;
       }
       container.dataset.webgl = "ok";
+      try {
+        onStatusRef.current?.("ok");
+      } catch (e) {
+        // Ignore.
+      }
       scene = new THREE.Scene();
       const camera = new THREE.PerspectiveCamera(
         45,
@@ -137,7 +162,7 @@ function ThreeShell({ testId, fallback, className, setup }) {
         if (setupDone || cancelled) return;
         setupDone = true;
         try {
-          api = setup({
+          const maybe = setup({
             container,
             scene,
             camera,
@@ -145,10 +170,38 @@ function ThreeShell({ testId, fallback, className, setup }) {
             mobile: isMobile(),
             isVisible: () => visible,
           });
-          extraDispose = api?.dispose || null;
+          if (maybe && typeof maybe.then === "function") {
+            maybe.then(
+              (resolved) => {
+                if (cancelled) {
+                  try {
+                    resolved?.dispose?.();
+                  } catch (e) {
+                    // Ignore.
+                  }
+                  return;
+                }
+                api = resolved;
+                extraDispose = resolved?.dispose || null;
+              },
+              (err) => {
+                // Log the real failure (async setup rejections were
+                // swallowed silently, which made an offline canvas
+                // undiagnosable in the round-5 probe).
+                try {
+                  console.warn("[ct-3d] setup failed:", testId, err);
+                } catch (e) {
+                  // Ignore.
+                }
+                if (!cancelled) markOffline();
+              }
+            );
+          } else {
+            api = maybe;
+            extraDispose = maybe?.dispose || null;
+          }
         } catch (e) {
-          setOffline(true);
-          container.dataset.webgl = "offline";
+          markOffline();
         }
       };
       io = new IntersectionObserver(
@@ -198,8 +251,7 @@ function ThreeShell({ testId, fallback, className, setup }) {
       };
       loop();
     } catch (e) {
-      setOffline(true);
-      container.dataset.webgl = "offline";
+      markOffline();
       if (renderer) disposeScene(scene || new THREE.Scene(), renderer);
       return undefined;
     }
@@ -239,7 +291,7 @@ function ThreeShell({ testId, fallback, className, setup }) {
 /* HERO — cinematic swoop, gold dust, smoke, shimmer, rain            */
 /* ------------------------------------------------------------------ */
 
-export function HeroCanvas({ rainOn }) {
+export function HeroCanvas({ rainOn, onWebglStatus }) {
   const rainRef = useRef(rainOn);
   rainRef.current = rainOn;
   const mouseRef = useRef({ x: 0, y: 0 });
@@ -260,24 +312,28 @@ export function HeroCanvas({ rainOn }) {
       testId="ct-3d-hero"
       fallback="[ 3D HERO OFFLINE ]"
       className="ct-3d-hero"
-      setup={({ container, scene, camera, renderer, mobile }) => {
+      onStatus={onWebglStatus}
+      setup={async ({ container, scene, camera, renderer, mobile }) => {
         scene.fog = new THREE.FogExp2(0x050508, 0.06);
         renderer.toneMappingExposure = 1.35;
         const cancelEnv = applyStudioEnv(scene, renderer, 0.85, "hero");
-        camera.position.set(12, 6, 15);
+        camera.position.set(13, 6, 14);
         const startPos = camera.position.clone();
         // Front 3/4 is the money shot — never a dead rear or top-down.
+        // The real car faces +Z, so the front-biased end position is
+        // mostly +Z with some +X (azimuth ~0.65 rad from the front).
         const endPos = new THREE.Vector3(
-          mobile ? 7 : 6.8,
+          mobile ? 6 : 5.2,
           mobile ? 2.2 : 1.9,
-          mobile ? 6 : 5.2
+          mobile ? 7.5 : 6.8
         );
 
-        const car = buildProceduralCar({ color: "#050508", accentColor: "#c9a84c", variant: "vintage" });
+        const car = await buildRealCar({ color: "#050508" });
         scene.add(car.group);
         scene.add(makeFloor(80, 0x020202, 0.08));
         scene.add(makeLightPool(4.5));
-        scene.add(makeContactShadow());
+        // Footprint is (width 2.6 along X, length 5.6 along Z).
+        scene.add(makeContactShadow(2.6, 5.6));
 
         const dust = makeDust(mobile ? 150 : 400);
         scene.add(dust);
@@ -336,18 +392,25 @@ export function HeroCanvas({ rainOn }) {
         const swoopStart = performance.now();
 
         return {
-          update(time) {
+          update(time, dt) {
             // Cinematic swoop: high + far -> low + close over the first 4s,
             // then a slow orbit with mouse parallax (hero.js behaviour).
             const swoopT = smooth((performance.now() - swoopStart) / 4000);
             const mx = mouseRef.current.x * (mobile ? 0.5 : 1.5);
             const my = mouseRef.current.y * (mobile ? 0.2 : 0.5);
+            // ROUND 5 — all eases are wall-clock damped (1-exp(-dt*k)),
+            // not per-frame factors: on a slow software renderer the
+            // loop runs at ~4fps, and a 0.03/frame lerp would leave the
+            // swoop half-finished and the lights half-lit for ~20s.
+            const ease = 1 - Math.exp(-(dt || 0.033) * 3);
+            const glow = 1 - Math.exp(-(dt || 0.033) * 0.6);
             // ROUND 4 — the old orbit circled a full 360°, so for half
             // of every minute the hero showed the car's REAR (its
             // weakest angle: flat slab + spare disc) and the money
             // shot was only momentary. Now the camera drifts in a
             // gentle ping-pong inside the front hemisphere (azimuth
-            // 0.45–1.35 rad, front 3/4 ±26°) and NEVER goes behind.
+            // 0.45–1.35 rad from the +Z front, front 3/4 ±26°) and
+            // NEVER goes behind.
             const az = 0.9 + Math.sin(time * 0.12) * 0.45;
             const orbit = new THREE.Vector3(
               Math.sin(az) * 8.56 + mx,
@@ -357,13 +420,13 @@ export function HeroCanvas({ rainOn }) {
             const desired = endPos.clone().lerp(orbit, swoopT);
             const from = startPos.clone().lerp(endPos, swoopT);
             const goal = from.lerp(desired, swoopT);
-            camera.position.lerp(goal, 0.03);
+            camera.position.lerp(goal, ease);
             camera.lookAt(target);
 
-            keyLight.intensity += (8 - keyLight.intensity) * 0.01;
-            rimLight.intensity += (9 - rimLight.intensity) * 0.01;
+            keyLight.intensity += (8 - keyLight.intensity) * glow;
+            rimLight.intensity += (9 - rimLight.intensity) * glow;
             underglow.intensity = 0.8 + Math.sin(time * 2) * 0.2;
-            shimmerLight.intensity += (3 - shimmerLight.intensity) * 0.01;
+            shimmerLight.intensity += (3 - shimmerLight.intensity) * glow;
             shimmerLight.position.set(
               Math.sin(time * 0.5) * 6,
               2,
@@ -418,39 +481,39 @@ export function HeroCanvas({ rainOn }) {
 /* GARAGE / SHOWROOM — drag-to-orbit, colour change, auto-rotate      */
 /* ------------------------------------------------------------------ */
 
-export function GarageCanvas({ car }) {
+export function GarageCanvas({ car, carIndex, onWebglStatus }) {
   const carRef = useRef(car);
   carRef.current = car;
+  const carIndexRef = useRef(carIndex);
+  carIndexRef.current = carIndex;
 
   return (
     <ThreeShell
       testId="ct-3d-garage"
       fallback="[ SHOWROOM 3D OFFLINE ]"
       className="ct-3d-garage"
-      setup={({ container, scene, camera, renderer }) => {
+      onStatus={onWebglStatus}
+      setup={async ({ container, scene, camera, renderer }) => {
         scene.fog = new THREE.FogExp2(0x0a0a0c, 0.05);
         renderer.toneMappingExposure = 1.2;
         const cancelEnv = applyStudioEnv(scene, renderer, 0.85, "garage");
         // Front 3/4 default — the money shot, never the rear. Pulled
-        // back so the whole car (scaled 1.25x) fits the stage.
-        camera.position.set(7.6, 3.0, 6.6);
+        // back so the whole car fits the stage.
+        camera.position.set(5.8, 2.8, 7.6);
         camera.lookAt(0, 0.8, 0);
 
-        const built = buildProceduralCar({
-          color: carRef.current.color,
-          accentColor: carRef.current.accentColor,
-          variant: variantForYear(carRef.current.year),
-        });
-        built.group.scale.set(1.25, 1.25, 1.25);
-        scene.add(built.group);
+        const car3d = await buildRealCar({ color: carRef.current.color });
+        car3d.group.scale.setScalar(1.15);
+        scene.add(car3d.group);
         // ROUND 4: roughness 0.15 + metalness 0.55 made the floor a
         // near-mirror — the key spotlight's specular highlight read as
         // a floating white orb on the floor in the rear view. 0.45
         // spreads it into a soft sheen; the contact shadow still reads.
         scene.add(makeFloor(80, 0x010101, 0.45));
         scene.add(makeLightPool(5));
-        // Contact shadow scales with the car (1.25x).
-        const garageShadow = makeContactShadow(5.6 * 1.25, 2.6 * 1.25, 0.6);
+        // Contact shadow scales with the car (1.15x); footprint is
+        // (width along X, length along Z).
+        const garageShadow = makeContactShadow(2.6 * 1.15, 5.6 * 1.15, 0.6);
         scene.add(garageShadow);
 
         scene.add(new THREE.AmbientLight(0xffffff, 0.5));
@@ -505,8 +568,8 @@ export function GarageCanvas({ car }) {
         fitCamera();
         const fitRO = new ResizeObserver(() => fitCamera());
         fitRO.observe(container);
-        // Gentle sweep that NEVER reaches the rear: azimuth 0 = side
-        // (+Z), PI/2 = front (+X). The auto-rotate ping-pongs between
+        // Gentle sweep that NEVER reaches the rear: azimuth 0 = front
+        // (+Z), PI/2 = side (+X). The auto-rotate ping-pongs between
         // front 3/4 and side 3/4 instead of spinning through the ugly
         // rear and sitting there.
         const AZ_MIN = 0.35;
@@ -542,15 +605,22 @@ export function GarageCanvas({ car }) {
 
         const targetBody = new THREE.Color(carRef.current.color);
         const targetAccent = new THREE.Color(carRef.current.accentColor);
-        let spinTarget = built.group.rotation.y;
+        // ROUND 5 — the old car-change spin rotated the car a full PI,
+        // which parked the REAR at the camera mid-transition. Now each
+        // car gets its own front-3/4 resting angle (a gentle turntable
+        // pulse, never past ±0.32 rad), so scroll never shows the rear.
+        let spinTarget = Math.sin((carIndexRef.current || 0) * 1.7) * 0.32;
+        car3d.group.rotation.y = spinTarget;
         let lastCarId = carRef.current.id;
         container.dataset.bodyColor = `#${targetBody.getHexString()}`;
         try {
           window.__ctGarage = {
             getAzimuth: () => controls.getAzimuthalAngle(),
-            getBodyColor: () => `#${built.bodyMat.color.getHexString()}`,
+            getDistance: () => +camera.position.distanceTo(controls.target).toFixed(2),
+            getStageSize: () => [container.clientWidth, container.clientHeight],
+            getBodyColor: () => `#${car3d.paintMats[0]?.color.getHexString() || "000000"}`,
             // Test hook: park the camera at an exact azimuth (radians;
-            // 0 = side, PI/2 = front) for angle screenshots.
+            // 0 = front, PI/2 = side) for angle screenshots.
             setView: (az, polar = 1.15) => {
               controls.autoRotate = false;
               const r = camera.position.distanceTo(controls.target);
@@ -567,19 +637,22 @@ export function GarageCanvas({ car }) {
         }
 
         return {
-          update() {
+          update(time, dt) {
             const current = carRef.current;
             if (current.id !== lastCarId) {
               lastCarId = current.id;
               targetBody.set(current.color);
               targetAccent.set(current.accentColor);
               container.dataset.bodyColor = `#${targetBody.getHexString()}`;
-              spinTarget = built.group.rotation.y + Math.PI;
+              spinTarget = Math.sin((carIndexRef.current || 0) * 1.7) * 0.32;
             }
-            built.bodyMat.color.lerp(targetBody, 0.06);
-            built.accentMat.color.lerp(targetAccent, 0.06);
-            moodLight.color.lerp(targetAccent, 0.06);
-            built.group.rotation.y += (spinTarget - built.group.rotation.y) * 0.05;
+            // ROUND 5 — wall-clock damping (see Hero): per-frame
+            // factors leave the paint half-lerped for seconds on a
+            // slow software renderer.
+            const ease = 1 - Math.exp(-(dt || 0.033) * 2);
+            car3d.paintMats.forEach((m) => m.color.lerp(targetBody, ease));
+            moodLight.color.lerp(targetAccent, ease);
+            car3d.group.rotation.y += (spinTarget - car3d.group.rotation.y) * ease;
             // Ping-pong the auto-rotate inside the front hemisphere.
             if (controls.autoRotate) {
               const az = controls.getAzimuthalAngle();
@@ -595,7 +668,7 @@ export function GarageCanvas({ car }) {
             controls.removeEventListener("start", onStart);
             controls.removeEventListener("end", onEnd);
             controls.dispose();
-            built.dispose();
+            car3d.dispose();
           },
         };
       }}
@@ -615,16 +688,19 @@ function partExplodeFactor(p, order, maxOrder) {
   return Math.min(1, Math.max(0, rise - fall));
 }
 
+/* ROUND 5 — labels track REAL parts of the GLB model (material-split
+   body + separate wheel nodes). Anchors are in car-local coords:
+   front +Z, up +Y. Wheel anchors are the hub (local origin). */
 const ANATOMY_LABELS = [
-  { part: "body", anchor: [0, 0.9, 0], text: "Aerodynamic Monocoque", dx: -150, dy: -80 },
-  { part: "cabin", anchor: [-0.5, 1.4, 0], text: "Swept Cabin", dx: 120, dy: -100 },
-  { part: "engine", anchor: [0, 0.5, 0], text: "Straight-8 Supercharged", dx: 130, dy: -40 },
-  { part: "interior", anchor: [-0.6, 1.0, 0], text: "Crimson Leather Cockpit", dx: -170, dy: -30 },
-  { part: "grille", anchor: [2.4, 0.9, 0], text: "Iconic Chrome Grille", dx: 90, dy: 50 },
-  { part: "flWheel", anchor: [0, 0.4, 0], text: "Wire-Spoke Alloy", dx: -30, dy: 100 },
+  { part: "body", anchor: [0, 1.1, 0.5], text: "Aerodynamic Monocoque", dx: -150, dy: -80 },
+  { part: "glass", anchor: [0, 1.45, -0.6], text: "Swept Glasshouse", dx: 120, dy: -100 },
+  { part: "interior", anchor: [0, 1.1, -0.4], text: "Crimson Leather Cockpit", dx: -170, dy: -30 },
+  { part: "grille", anchor: [0, 0.8, 1.95], text: "Iconic Chrome Grille", dx: 90, dy: 50 },
+  { part: "lamps", anchor: [0.83, 0.92, 1.82], text: "Faired Headlamps", dx: 130, dy: -40 },
+  { part: "flWheel", anchor: [0, 0, 0], text: "Wire-Spoke Wheels", dx: -30, dy: 100 },
 ];
 
-export function AnatomyCanvas({ progress }) {
+export function AnatomyCanvas({ progress, onWebglStatus }) {
   const progressRef = useRef(progress);
   progressRef.current = progress;
 
@@ -633,20 +709,32 @@ export function AnatomyCanvas({ progress }) {
       testId="ct-3d-anatomy"
       fallback="[ ANATOMY 3D OFFLINE ]"
       className="ct-3d-anatomy"
-      setup={({ container, scene, camera, renderer }) => {
+      onStatus={onWebglStatus}
+      setup={async ({ container, scene, camera, renderer }) => {
         scene.fog = new THREE.FogExp2(0x020202, 0.05);
         renderer.toneMappingExposure = 1.2;
         const cancelEnv = applyStudioEnv(scene, renderer, 0.85, "anatomy");
-        camera.position.set(8.5, 5, 10.5);
+        // Camera: CLOSE on the assembled car (it fills the frame),
+        // pulling BACK as the parts fly apart — the explode's biggest
+        // spread is vertical (glass +2.8m), so the exploded view needs
+        // the distance to keep the glasshouse inside the frame. The
+        // old path had it backwards (farthest when assembled), which
+        // left the car at ~30% of the stage.
+        camera.position.set(3.6, 2.2, 4.4);
         const camStart = camera.position.clone();
-        const camExploded = new THREE.Vector3(7.5, 4.2, 9.5);
-        const camPush = new THREE.Vector3(7, 3.8, 8.5);
+        const camExploded = new THREE.Vector3(5.2, 3.0, 6.4);
+        const camPush = new THREE.Vector3(3.3, 2.0, 4.0);
 
-        const built = buildProceduralCar({ color: "#050508", accentColor: "#c9a84c", variant: "vintage" });
+        // ROUND 5 — the 14-part procedural explode is replaced by a
+        // REAL material-split explode: the merged body mesh is broken
+        // into one mesh per material group (see realCar.js) and the
+        // parts fly apart by material (shell, glass, grille, lamps,
+        // tail lenses, interior, chassis) + the 4 separate wheels.
+        const built = await buildRealCar({ color: "#050508", splitBody: true });
         scene.add(built.group);
         scene.add(makeFloor(100, 0x010101, 0.1));
         scene.add(makeLightPool(5));
-        scene.add(makeContactShadow());
+        scene.add(makeContactShadow(2.6, 5.6));
 
         scene.add(new THREE.AmbientLight(0x0a0a0f, 0.5));
         const topSpot = new THREE.SpotLight(0xfff5e6, 8);
@@ -736,6 +824,7 @@ export function AnatomyCanvas({ progress }) {
               const base = part.userData.base;
               const off = part.userData.explode;
               const rot = part.userData.explodeRot;
+              const baseRot = part.userData.baseRot || { x: 0, y: 0, z: 0 };
               if (!base || !off) return;
               const e = partExplodeFactor(p, part.userData.order || 0, maxOrder);
               overall = Math.max(overall, e);
@@ -744,7 +833,12 @@ export function AnatomyCanvas({ progress }) {
                 base.y + off.y * e,
                 base.z + off.z * e
               );
-              if (rot) part.rotation.set(rot.x * e, rot.y * e, rot.z * e);
+              if (rot)
+                part.rotation.set(
+                  baseRot.x + rot.x * e,
+                  baseRot.y + rot.y * e,
+                  baseRot.z + rot.z * e
+                );
             });
             if (overall > 0.5) everExploded = true;
             container.dataset.explode = overall.toFixed(2);
@@ -754,10 +848,10 @@ export function AnatomyCanvas({ progress }) {
             // ROUND 4 — the old code spun the whole exploded model a
             // FULL 360°, so mid-explode the car showed its rear and
             // the labels chased a spinning target: it read as a
-            // glitch, not a diagram. Now a gentle 57° turn that
-            // keeps the front 3/4 in view the whole time.
+            // glitch, not a diagram. Now a gentle turn that keeps the
+            // front 3/4 in view the whole time (max ~29°).
             built.group.rotation.y =
-              Math.min(1, Math.max(0, (p - 0.42) / 0.3)) * 1.0;
+              Math.min(1, Math.max(0, (p - 0.42) / 0.3)) * 0.5;
             // Camera: wide on approach, closer on explode, subtle push-in
             // as the parts snap back together.
             const camTarget = new THREE.Vector3().lerpVectors(
@@ -849,7 +943,7 @@ export function AnatomyCanvas({ progress }) {
 /* SPEED — rear view, rushing road, tail-light glow, engine rev       */
 /* ------------------------------------------------------------------ */
 
-export function SpeedCanvas({ progress, soundOn }) {
+export function SpeedCanvas({ progress, soundOn, onWebglStatus }) {
   const progressRef = useRef(progress);
   progressRef.current = progress;
   const soundRef = useRef(soundOn);
@@ -860,16 +954,25 @@ export function SpeedCanvas({ progress, soundOn }) {
       testId="ct-3d-speed"
       fallback="[ SPEED 3D OFFLINE ]"
       className="ct-3d-speed"
-      setup={({ container, scene, camera, renderer, mobile, isVisible }) => {
+      onStatus={onWebglStatus}
+      setup={async ({ container, scene, camera, renderer, mobile, isVisible }) => {
         scene.fog = new THREE.FogExp2(0x020202, 0.04);
         renderer.toneMappingExposure = 1.2;
         const cancelEnv = applyStudioEnv(scene, renderer, 0.6, "speed");
         camera.position.set(0, 3.0, 7);
         const baseCam = new THREE.Vector3(0, 3.0, 7);
 
-        const built = buildProceduralCar({ color: "#050508", accentColor: "#c9a84c", variant: "vintage" });
-        built.group.rotation.y = Math.PI / 2;
+        const built = await buildRealCar({ color: "#050508" });
+        // REAR view: the real car faces +Z, so turn it around — the
+        // camera at +Z then sees the tail (Lens_Red lenses + the
+        // sloping fastback tail). Wheels spin as the road rushes.
+        built.group.rotation.y = Math.PI;
         scene.add(built.group);
+        // Tail lamps glow: Lens_Red is the real tail-lens material.
+        built.tailMats.forEach((m) => {
+          m.emissive = new THREE.Color(0xff0000);
+          m.emissiveIntensity = 2;
+        });
 
         const floor = new THREE.Mesh(
           new THREE.PlaneGeometry(40, 400),
@@ -950,7 +1053,7 @@ export function SpeedCanvas({ progress, soundOn }) {
         scene.add(fillLight);
 
         return {
-          update(time) {
+          update(time, dt) {
             const p = progressRef.current
               ? Math.min(1, Math.max(0, progressRef.current.get()))
               : 0;
@@ -992,7 +1095,13 @@ export function SpeedCanvas({ progress, soundOn }) {
 
             built.group.position.y = Math.sin(time * 25) * (shake * 0.6);
             built.group.rotation.z = Math.sin(time * 2) * 0.02;
-            built.tailMat.emissiveIntensity = 2 + Math.sin(time * 6) * 0.8;
+            // Wheels spin with the road (axles along X; radius 0.36m).
+            built.wheels.forEach((w) => {
+              w.rotation.x += ((velocity * (dt || 0.033)) / 0.36) * 0.5;
+            });
+            built.tailMats.forEach((m) => {
+              m.emissiveIntensity = 2 + Math.sin(time * 6) * 0.8;
+            });
 
             engineUpdate(soundRef.current && isVisible(), p);
           },
@@ -1014,7 +1123,7 @@ export function SpeedCanvas({ progress, soundOn }) {
 /* OUTRO — dense fog, headlights on, slow camera push-in              */
 /* ------------------------------------------------------------------ */
 
-export function OutroCanvas({ progress }) {
+export function OutroCanvas({ progress, onWebglStatus }) {
   const progressRef = useRef(progress);
   progressRef.current = progress;
 
@@ -1023,24 +1132,26 @@ export function OutroCanvas({ progress }) {
       testId="ct-3d-outro"
       fallback="[ OUTRO 3D OFFLINE ]"
       className="ct-3d-outro"
-      setup={({ container, scene, camera, renderer }) => {
+      onStatus={onWebglStatus}
+      setup={async ({ container, scene, camera, renderer }) => {
         scene.fog = new THREE.FogExp2(0x010101, 0.08);
         const cancelEnv = applyStudioEnv(scene, renderer, 0.6, "outro");
         camera.position.set(2, 3.5, 14);
         camera.lookAt(0, 0.8, -2);
 
-        const built = buildProceduralCar({ color: "#050508", accentColor: "#c9a84c", variant: "vintage" });
-        built.lampMat.emissiveIntensity = 5;
-        // FRONT toward the camera: rotation.y = -PI/2 maps local +X
-        // (the grille/headlights) to world +Z. Round 2 used +PI/2, which
-        // faced the car AWAY — the headlights were invisible from the
-        // camera and the spots shone from the wrong end.
-        built.group.rotation.y = -Math.PI / 2;
+        const built = await buildRealCar({ color: "#050508" });
+        // Headlamp lenses on: Lamp_Glass is the real headlamp material.
+        built.lampMats.forEach((m) => {
+          m.emissive = new THREE.Color(0xfff5e6);
+          m.emissiveIntensity = 5;
+        });
+        // FRONT toward the camera: the real car already faces +Z, so
+        // no rotation is needed (the old procedural car needed -PI/2).
         built.group.position.set(0, 0, -2);
         scene.add(built.group);
         scene.add(makeFloor(100, 0x000000, 0.1));
         scene.add(makeLightPool(5));
-        const outroShadow = makeContactShadow();
+        const outroShadow = makeContactShadow(2.6, 5.6);
         outroShadow.position.z = -2;
         scene.add(outroShadow);
 

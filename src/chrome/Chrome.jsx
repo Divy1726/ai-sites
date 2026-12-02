@@ -394,6 +394,17 @@ function Footer({ goTo }) {
         <span className="ct-footer-bottom-mid">THE GOLDEN AGE OF AUTOMOBILES</span>
         <span>1936 — 1973</span>
       </div>
+      <div className="ct-footer-credit">
+        3D car model: &ldquo;Streamline Coupe&rdquo; by{" "}
+        <a
+          href="https://vinish.dev/free-3d-models/"
+          target="_blank"
+          rel="noreferrer"
+        >
+          vinish.dev
+        </a>
+        , CC BY 4.0 — recoloured
+      </div>
     </footer>
   );
 }
@@ -405,6 +416,13 @@ function Footer({ goTo }) {
 function Hero({ soundOn }) {
   const ref = useRef(null);
   const [rainOn, setRainOn] = useState(false);
+  // ROUND 5 — the photo is a TRUE offline fallback now: it renders
+  // only while WebGL has not reported "ok" (the old CSS dim rule lost
+  // to framer-motion's inline opacity and the photo bled through).
+  // NOTE: onStatus sends the strings "ok" | "offline" — coerce to a
+  // boolean here, or "offline" (truthy!) would hide the photo too.
+  const [webglOk, setWebglOk] = useState(false);
+  const onWebglStatus = (s) => setWebglOk(s === "ok");
   const { scrollYProgress } = useScroll({
     target: ref,
     offset: ["start start", "end start"],
@@ -424,13 +442,15 @@ function Hero({ soundOn }) {
   return (
     <section ref={ref} className="ct-hero">
       <div className="ct-hero-media" aria-hidden="true">
-        <motion.img
-          className="ct-hero-img"
-          src={IMG.bugatti}
-          alt=""
-          style={{ y: imgY, scale: imgScale }}
-        />
-        <HeroCanvas rainOn={rainOn} />
+        {webglOk ? null : (
+          <motion.img
+            className="ct-hero-img"
+            src={IMG.bugatti}
+            alt=""
+            style={{ y: imgY, scale: imgScale }}
+          />
+        )}
+        <HeroCanvas rainOn={rainOn} onWebglStatus={onWebglStatus} />
         <span className="ct-hero-shade" />
         {rainOn ? (
           <span
@@ -670,6 +690,8 @@ function SpeedSection({ soundOn }) {
 
 function AnatomySection() {
   const ref = useRef(null);
+  const [webglOk, setWebglOk] = useState(false);
+  const onWebglStatus = (s) => setWebglOk(s === "ok");
   // PINNED showcase (like Speed): ["start start","end end"] + a 300vh
   // section with the stage sticky at 100vh, so the whole explode ->
   // flash -> snap-back cycle plays on screen. The owner's original used
@@ -690,13 +712,15 @@ function AnatomySection() {
       />
       <div className="ct-anatomy-stage">
         <div className="ct-anatomy-frame" data-cursor="VIEW">
-          <img
-            className="ct-anatomy-img"
-            src={IMG.mercedes540k}
-            alt="Mercedes-Benz 540K side profile"
-            loading="lazy"
-          />
-          <AnatomyCanvas progress={scrollYProgress} />
+          {webglOk ? null : (
+            <img
+              className="ct-anatomy-img"
+              src={IMG.mercedes540k}
+              alt="Mercedes-Benz 540K side profile"
+              loading="lazy"
+            />
+          )}
+          <AnatomyCanvas progress={scrollYProgress} onWebglStatus={onWebglStatus} />
           <span className="ct-anatomy-shade" aria-hidden="true" />
         </div>
         <motion.figure
@@ -850,6 +874,8 @@ function HallOfFame({ goTo }) {
 
 function Outro({ goTo }) {
   const ref = useRef(null);
+  const [webglOk, setWebglOk] = useState(false);
+  const onWebglStatus = (s) => setWebglOk(s === "ok");
   const { scrollYProgress } = useScroll({
     target: ref,
     offset: ["start end", "end end"],
@@ -859,13 +885,15 @@ function Outro({ goTo }) {
   return (
     <section ref={ref} className="ct-outro">
       <div className="ct-outro-media" aria-hidden="true">
-        <motion.img
-          className="ct-outro-img"
-          src={IMG.road}
-          alt=""
-          style={{ y: imgY }}
-        />
-        <OutroCanvas progress={scrollYProgress} />
+        {webglOk ? null : (
+          <motion.img
+            className="ct-outro-img"
+            src={IMG.road}
+            alt=""
+            style={{ y: imgY }}
+          />
+        )}
+        <OutroCanvas progress={scrollYProgress} onWebglStatus={onWebglStatus} />
         <span className="ct-outro-shade" />
       </div>
       <div className="ct-outro-content">
@@ -915,28 +943,123 @@ function HomePage({ goTo, soundOn }) {
 }
 
 /* ------------------------------------------------------------------ */
-/* GARAGE (showroom)                                                  */
+/* GARAGE (showroom) — ROUND 5: scroll-driven showroom, like the     */
+/* AURELIA pinned story. A tall section (~340vh) with a sticky 100vh */
+/* stage: scrolling advances through the cars — the real 3D car turns */
+/* to a new front-3/4 angle, the paint lerps to the next car's colour */
+/* and the info panel crossfades. Drag-orbit still works (OrbitControls); */
+/* scroll = next car, drag = look around. Era chips + the car list    */
+/* still work: clicking a car jumps the scroll to that car's slot.    */
+/* Mobile (<768px) degrades to the old click-to-change layout: the    */
+/* pin is off and scroll does not drive the car.                       */
+/*                                                                     */
+/* Scroll chain rules (hard-won): raw progress only, no springs on    */
+/* the chain (Lenis already smooths), px numbers only, and the sticky */
+/* stage's ancestors must never be overflow-x:hidden (the root uses   */
+/* overflow-x:clip).                                                   */
 /* ------------------------------------------------------------------ */
+
+const GARAGE_SCROLL_VH = 340;
 
 function GaragePage() {
   const [era, setEra] = useState("All");
   const [selectedId, setSelectedId] = useState(CARS[0].id);
+  const [webglOk, setWebglOk] = useState(false);
+  const onWebglStatus = (s) => setWebglOk(s === "ok");
+  const [isMobile, setIsMobile] = useState(false);
+  const scrollRef = useRef(null);
 
   const filtered = era === "All" ? CARS : CARS.filter((c) => c.era === era);
   const car = CARS.find((c) => c.id === selectedId) || filtered[0] || CARS[0];
+  const carIndex = Math.max(0, filtered.findIndex((c) => c.id === car.id));
+
+  const filteredRef = useRef(filtered);
+  filteredRef.current = filtered;
+  const selectedRef = useRef(selectedId);
+  selectedRef.current = selectedId;
+  const isMobileRef = useRef(isMobile);
+  isMobileRef.current = isMobile;
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 768px)");
+    const update = () => setIsMobile(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  // Scroll progress across the tall section -> car index. Raw progress
+  // only; the index snaps per car so the panel + paint settle on one
+  // car per step instead of sliding through intermediates.
+  const { scrollYProgress } = useScroll({
+    target: scrollRef,
+    offset: ["start start", "end end"],
+  });
+  useMotionValueEvent(scrollYProgress, "change", (v) => {
+    if (isMobileRef.current) return;
+    const list = filteredRef.current;
+    if (!list.length) return;
+    const idx = Math.min(
+      list.length - 1,
+      Math.max(0, Math.round(v * (list.length - 1)))
+    );
+    const nextId = list[idx].id;
+    if (nextId !== selectedRef.current) setSelectedId(nextId);
+  });
+
+  // The tall pinned section changes the page height — re-measure Lenis
+  // and scroll-linked animations once it mounts (and when the era
+  // filter changes the car count).
+  useEffect(() => {
+    const lenis = getLenis();
+    try {
+      lenis?.resize?.();
+    } catch (e) {
+      // Ignore.
+    }
+    window.dispatchEvent(new Event("resize"));
+  }, [era]);
+
+  // Scroll the page so the given car index sits in the sticky stage.
+  function scrollToIndex(idx, immediate = false) {
+    const el = scrollRef.current;
+    if (!el || isMobileRef.current) return;
+    const list = filteredRef.current;
+    if (!list.length) return;
+    const clamped = Math.min(list.length - 1, Math.max(0, idx));
+    const top = el.getBoundingClientRect().top + window.scrollY;
+    const total = Math.max(0, el.offsetHeight - window.innerHeight);
+    const frac = list.length > 1 ? clamped / (list.length - 1) : 0;
+    const y = top + frac * total;
+    const lenis = getLenis();
+    if (lenis) {
+      try {
+        lenis.scrollTo(y, immediate ? { immediate: true, force: true } : {});
+        return;
+      } catch (e) {
+        // Fall through to native.
+      }
+    }
+    window.scrollTo({ top: y, behavior: immediate ? "instant" : "smooth" });
+  }
 
   function pickEra(next) {
     playMetallicClick();
     setEra(next);
     const list = next === "All" ? CARS : CARS.filter((c) => c.era === next);
-    if (list.length && !list.some((c) => c.id === selectedId)) {
+    if (list.length) {
       setSelectedId(list[0].id);
+      // The new list re-maps scroll -> car; park at the top of the
+      // section so the first car of the era is showing.
+      requestAnimationFrame(() => scrollToIndex(0, true));
     }
   }
 
   function pickCar(id) {
     playMetallicClick();
     setSelectedId(id);
+    const idx = filteredRef.current.findIndex((c) => c.id === id);
+    if (idx >= 0) scrollToIndex(idx);
   }
 
   return (
@@ -946,7 +1069,7 @@ function GaragePage() {
           index="01"
           kicker="THE GARAGE"
           title="Choose Your *Legend*"
-          sub="Twelve machines under one roof. Pick an era, pick a car — the room does the rest."
+          sub="Twelve machines under one roof. Scroll to drive through them — or pick an era, pick a car."
         />
         <div className="ct-era-chips" role="tablist" aria-label="Filter by era">
           {ERAS.map((e) => (
@@ -967,81 +1090,101 @@ function GaragePage() {
         </div>
       </div>
 
-      <div className="ct-garage-body">
-        <nav className="ct-garage-selector" aria-label="Car selector">
-          {filtered.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              className={`ct-selector-btn${c.id === car.id ? " ct-selector-btn-active" : ""}`}
-              onClick={() => pickCar(c.id)}
-              data-cursor="DRIVE"
-            >
-              <span className="ct-selector-year">{c.year}</span>
-              <span className="ct-selector-name">{c.name}</span>
-            </button>
-          ))}
-        </nav>
+      <section
+        ref={scrollRef}
+        className="ct-garage-scroll"
+        style={{ height: `${GARAGE_SCROLL_VH}vh` }}
+        aria-label="Showroom — scroll to change car"
+      >
+        <div className="ct-garage-sticky">
+          <div className="ct-garage-body">
+            <nav className="ct-garage-selector" aria-label="Car selector">
+              {filtered.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`ct-selector-btn${c.id === car.id ? " ct-selector-btn-active" : ""}`}
+                  onClick={() => pickCar(c.id)}
+                >
+                  <span className="ct-selector-year">{c.year}</span>
+                  <span className="ct-selector-name">{c.name}</span>
+                </button>
+              ))}
+            </nav>
 
-        <div className="ct-garage-stage" data-cursor="DRIVE">
-          <AnimatePresence mode="wait">
-            <motion.img
-              key={car.id}
-              className="ct-garage-img"
-              src={car.img}
-              alt={car.name}
-              initial={{ opacity: 0, scale: 1.05 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-            />
-          </AnimatePresence>
-          <GarageCanvas car={car} />
-          <span className="ct-garage-stage-shade" aria-hidden="true" />
-          <span className="ct-garage-stage-year" aria-hidden="true">
-            {car.year}
-          </span>
+            <div className="ct-garage-stage" data-cursor="DRIVE">
+              {webglOk ? null : (
+                <AnimatePresence mode="wait">
+                  <motion.img
+                    key={car.id}
+                    className="ct-garage-img"
+                    src={car.img}
+                    alt={car.name}
+                    initial={{ opacity: 0, scale: 1.05 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
+                  />
+                </AnimatePresence>
+              )}
+              <GarageCanvas car={car} carIndex={carIndex} onWebglStatus={onWebglStatus} />
+              <span className="ct-garage-stage-shade" aria-hidden="true" />
+              <span className="ct-garage-stage-year" aria-hidden="true">
+                {car.year}
+              </span>
+              <span className="ct-garage-scroll-count" aria-hidden="true">
+                {String(carIndex + 1).padStart(2, "0")} /{" "}
+                {String(filtered.length).padStart(2, "0")}
+              </span>
+            </div>
+
+            <aside className="ct-garage-panel">
+              {/* popLayout (not "wait"): the old panel exits while the new
+                  one enters, so the panel changes at the same instant as
+                  the scroll counter — "wait" queued the exit and the panel
+                  trailed the counter by ~0.35s on fast scrolls. Popping
+                  the exiting card out of layout also keeps the grid from
+                  jumping while both cards are briefly mounted. */}
+              <AnimatePresence mode="popLayout">
+                <motion.div
+                  key={car.id}
+                  className="ct-glass"
+                  initial={{ opacity: 0, y: 16 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -10 }}
+                  transition={{ duration: 0.35, ease: "easeOut" }}
+                >
+                  <div className="ct-glass-badges">
+                    <span className="ct-era-badge">{car.era}</span>
+                    <RarityBadge rarity={car.rarity} />
+                  </div>
+                  <h3 className="ct-glass-name">{car.name}</h3>
+                  <p className="ct-glass-year">{car.year}</p>
+                  <p className="ct-glass-tagline">“{car.tagline}”</p>
+                  <div className="ct-glass-specs">
+                    <div className="ct-glass-spec">
+                      <span className="ct-glass-spec-label">Engine</span>
+                      <span className="ct-glass-spec-value">{car.engine}</span>
+                    </div>
+                    <div className="ct-glass-spec">
+                      <span className="ct-glass-spec-label">Power</span>
+                      <span className="ct-glass-spec-value">{car.power}</span>
+                    </div>
+                    <div className="ct-glass-spec">
+                      <span className="ct-glass-spec-label">Body</span>
+                      <span className="ct-glass-spec-value">{car.bodyStyle}</span>
+                    </div>
+                  </div>
+                  <div className="ct-glass-fact">
+                    <span className="ct-glass-fact-label">Archival Fact</span>
+                    <p>{car.funFact}</p>
+                  </div>
+                </motion.div>
+              </AnimatePresence>
+            </aside>
+          </div>
         </div>
-
-        <aside className="ct-garage-panel">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={car.id}
-              className="ct-glass"
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
-              transition={{ duration: 0.35, ease: "easeOut" }}
-            >
-              <div className="ct-glass-badges">
-                <span className="ct-era-badge">{car.era}</span>
-                <RarityBadge rarity={car.rarity} />
-              </div>
-              <h3 className="ct-glass-name">{car.name}</h3>
-              <p className="ct-glass-year">{car.year}</p>
-              <p className="ct-glass-tagline">“{car.tagline}”</p>
-              <div className="ct-glass-specs">
-                <div className="ct-glass-spec">
-                  <span className="ct-glass-spec-label">Engine</span>
-                  <span className="ct-glass-spec-value">{car.engine}</span>
-                </div>
-                <div className="ct-glass-spec">
-                  <span className="ct-glass-spec-label">Power</span>
-                  <span className="ct-glass-spec-value">{car.power}</span>
-                </div>
-                <div className="ct-glass-spec">
-                  <span className="ct-glass-spec-label">Body</span>
-                  <span className="ct-glass-spec-value">{car.bodyStyle}</span>
-                </div>
-              </div>
-              <div className="ct-glass-fact">
-                <span className="ct-glass-fact-label">Archival Fact</span>
-                <p>{car.funFact}</p>
-              </div>
-            </motion.div>
-          </AnimatePresence>
-        </aside>
-      </div>
+      </section>
     </div>
   );
 }
