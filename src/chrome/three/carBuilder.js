@@ -134,30 +134,122 @@ function getPmremEnv(renderer) {
   return tex;
 }
 
+/**
+ * ROUND 4 — lazy PMREM. The round-3 version baked the PMREM env
+ * SYNCHRONOUSLY at mount: ~9s per canvas on SwiftShader, and the
+ * CHROME home mounts FOUR canvases at once, so opening the site
+ * froze the main thread for ~37s (measured in-page) — the click
+ * looked dead and the page read as broken/glitchy. Now the cheap
+ * painted texture goes on immediately (first frame in ms) and the
+ * PMREM bake upgrades the env on an idle callback, off the critical
+ * path. If the bake never runs (tab hidden, slow device), the painted
+ * texture is the env — never a freeze, never a blank.
+ */
 export function applyStudioEnv(scene, renderer, intensity = 0.85) {
+  let cancelled = false;
+  let idleId = 0;
+  let timeoutId = 0;
   try {
-    const tex = getPmremEnv(renderer) || makeStudioEnvTexture();
-    scene.environment = tex;
+    scene.environment = makeStudioEnvTexture();
     scene.environmentIntensity = intensity;
   } catch (e) {
     // No environment — the direct lights still carry the scene.
   }
-  return () => {};
+  const upgrade = () => {
+    if (cancelled) return;
+    try {
+      const tex = getPmremEnv(renderer);
+      if (tex && !cancelled) {
+        scene.environment = tex;
+        scene.environmentIntensity = intensity;
+      }
+    } catch (e) {
+      // Painted texture stays — no harm done.
+    }
+  };
+  try {
+    if (typeof window !== "undefined" && window.requestIdleCallback) {
+      idleId = window.requestIdleCallback(upgrade, { timeout: 4000 });
+    } else {
+      timeoutId = window.setTimeout(upgrade, 600);
+    }
+  } catch (e) {
+    // Painted texture stays.
+  }
+  return () => {
+    cancelled = true;
+    try {
+      if (idleId && window.cancelIdleCallback) window.cancelIdleCallback(idleId);
+      if (timeoutId) window.clearTimeout(timeoutId);
+    } catch (e) {
+      // Ignore.
+    }
+  };
 }
 
-export function makeFloor(size = 90, color = 0x020202, roughness = 0.12) {
+export function makeFloor(size = 90, color = 0x020202, roughness = 0.28) {
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(size, size),
     new THREE.MeshStandardMaterial({
       color,
       roughness,
-      metalness: 0.85,
+      // ROUND 4: metalness 0.85 made the floor a mirror that swallowed
+      // shadows — the car floated. 0.55 keeps a dark sheen while the
+      // contact shadow + key-light shadow actually read.
+      metalness: 0.55,
       envMapIntensity: 0.25,
     })
   );
   floor.rotation.x = -Math.PI / 2;
   floor.receiveShadow = true;
   return floor;
+}
+
+/**
+ * ROUND 4 — soft contact shadow: a dark radial ellipse that hugs the
+ * car's footprint. The round-3 car floated because the floor is a
+ * near-black metal plane (shadows barely read on it) and the light
+ * pool was a faint additive glow. A real contact shadow grounds the
+ * tyres instantly — the single cheapest realism win.
+ */
+export function makeContactShadow(width = 5.6, depth = 2.6, opacity = 0.55) {
+  const c = document.createElement("canvas");
+  c.width = 256;
+  c.height = 128;
+  const g = c.getContext("2d");
+  // Elliptical falloff: scale the context, then a circular gradient
+  // becomes an ellipse that fades to zero at every canvas edge.
+  g.save();
+  g.translate(128, 64);
+  g.scale(1, 0.5);
+  const grad = g.createRadialGradient(0, 0, 4, 0, 0, 126);
+  grad.addColorStop(0, `rgba(0,0,0,${opacity})`);
+  grad.addColorStop(0.55, `rgba(0,0,0,${opacity * 0.55})`);
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = grad;
+  g.fillRect(-128, -128, 256, 256);
+  g.restore();
+  const tex = new THREE.CanvasTexture(c);
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(width, depth),
+    new THREE.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      depthWrite: false,
+    })
+  );
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.position.y = 0.015;
+  return mesh;
+}
+
+/** Annular arc sliver (curved glass panel) in the XY plane. */
+function arcSliverShape(cx, cy, rOut, rIn, a0, a1) {
+  const s = new THREE.Shape();
+  s.absarc(cx, cy, rOut, a0, a1, false);
+  s.absarc(cx, cy, rIn, a1, a0, true);
+  s.closePath();
+  return s;
 }
 
 /** Warm radial light pool under the car so it sits in a spotlight. */
@@ -265,14 +357,14 @@ function profileShape(points, closeBottom = true) {
   return s;
 }
 
-function extrude(shape, depth, bevel = 0.06, bevelSegments = 3) {
+function extrude(shape, depth, bevel = 0.06, bevelSegments = 4) {
   const geo = new THREE.ExtrudeGeometry(shape, {
     depth,
     bevelEnabled: true,
     bevelThickness: bevel,
     bevelSize: bevel,
     bevelSegments,
-    curveSegments: 24,
+    curveSegments: 32,
   });
   geo.translate(0, 0, -depth / 2);
   return geo;
@@ -287,34 +379,49 @@ function archBandShape(cx, cy, rOut, rIn, a0 = 0.06, a1 = Math.PI - 0.06) {
   return s;
 }
 
+/* ROUND 4 — the round-3 profile was 10 straight segments: a flat
+   deck, a flat bonnet, a flat slab roof. From the side it read as a
+   toy. The profiles below are denser and curved everywhere it
+   matters: rounded tail, crowned deck + bonnet, a genuinely curved
+   teardrop roofline, raked glass. `shield` is the curved windscreen
+   arc (centre, radius, start/end angles, radians); `hoodCurve` is
+   the bonnet skin following the crown. */
 const PROFILES = {
   vintage: {
     body: [
-      [-2.32, 0.38],
-      ["q", -2.42, 0.55, -2.38, 0.72],
-      [-2.36, 0.88],
-      [-2.05, 0.99],
-      [-1.45, 1.01],
-      [0.45, 1.01],
-      [0.6, 0.97],
-      [2.02, 0.9],
-      [2.2, 0.86],
-      [2.28, 0.6],
-      [2.28, 0.38],
+      [-2.28, 0.38],
+      ["q", -2.44, 0.42, -2.44, 0.62],
+      ["q", -2.42, 0.82, -2.28, 0.92],
+      [-2.0, 0.99],
+      ["q", -1.2, 1.03, -0.4, 1.03],
+      ["q", 0.4, 1.03, 0.7, 0.99],
+      ["q", 1.4, 1.0, 2.0, 0.92],
+      ["q", 2.22, 0.88, 2.3, 0.7],
+      ["q", 2.32, 0.55, 2.28, 0.38],
     ],
     bodyDepth: 1.15,
     bodyBevel: 0.09,
     cabin: [
       [-1.42, 1.0],
-      [-1.38, 1.26],
-      ["q", -1.3, 1.4, -1.12, 1.42],
-      [-0.2, 1.46],
-      [0.18, 1.4],
+      [-1.4, 1.18],
+      ["q", -1.36, 1.34, -1.18, 1.42],
+      ["q", -0.7, 1.5, -0.15, 1.49],
+      ["q", 0.12, 1.47, 0.28, 1.32],
       [0.52, 1.0],
     ],
     cabinDepth: 0.88,
     cabinBevel: 0.09,
-    hoodTop: 1.06,
+    // Curved windscreen arc: chord (0.28,1.32) -> cowl (0.52,1.0),
+    // sagitta 0.03, R 0.682, centre (-0.122, 0.769). The front edge is
+    // one straight segment so the arc sits proud of the face.
+    shield: { cx: -0.122, cy: 0.769, r: 0.682, a0: 0.346, a1: 0.941 },
+    hoodCurve: [
+      [0.55, 1.045],
+      ["q", 1.4, 1.06, 2.12, 0.945],
+      [2.12, 0.915],
+      [0.55, 1.015],
+    ],
+    hoodTop: 1.04,
     hoodFront: 2.14,
     hoodRear: 0.55,
     grilleTall: true,
@@ -329,30 +436,37 @@ const PROFILES = {
   },
   sleek: {
     body: [
-      [-2.3, 0.34],
-      ["q", -2.4, 0.5, -2.36, 0.68],
-      [-2.34, 0.8],
-      [-2.0, 0.88],
-      [-1.4, 0.9],
-      [0.45, 0.9],
-      [0.6, 0.86],
-      [2.05, 0.8],
-      [2.22, 0.76],
-      [2.28, 0.52],
-      [2.28, 0.34],
+      [-2.26, 0.34],
+      ["q", -2.42, 0.38, -2.42, 0.56],
+      ["q", -2.4, 0.74, -2.26, 0.84],
+      [-1.95, 0.89],
+      ["q", -1.1, 0.93, -0.3, 0.93],
+      ["q", 0.5, 0.93, 0.75, 0.89],
+      ["q", 1.45, 0.9, 2.02, 0.82],
+      ["q", 2.22, 0.78, 2.3, 0.62],
+      ["q", 2.32, 0.48, 2.28, 0.34],
     ],
     bodyDepth: 1.25,
     bodyBevel: 0.08,
     cabin: [
       [-1.35, 0.88],
-      [-1.3, 1.12],
-      ["q", -1.22, 1.24, -1.05, 1.26],
-      [-0.15, 1.28],
-      [0.15, 1.22],
+      [-1.32, 1.06],
+      ["q", -1.28, 1.2, -1.1, 1.27],
+      ["q", -0.6, 1.33, -0.1, 1.32],
+      ["q", 0.1, 1.3, 0.26, 1.14],
       [0.5, 0.88],
     ],
     cabinDepth: 0.96,
     cabinBevel: 0.08,
+    // Curved windscreen arc: chord (0.26,1.14) -> cowl (0.5,0.88),
+    // sagitta 0.03, R 0.536, centre (0.008, 0.667).
+    shield: { cx: 0.008, cy: 0.667, r: 0.536, a0: 0.408, a1: 1.08 },
+    hoodCurve: [
+      [0.55, 0.935],
+      ["q", 1.4, 0.95, 2.12, 0.845],
+      [2.12, 0.815],
+      [0.55, 0.905],
+    ],
     hoodTop: 0.94,
     hoodFront: 2.14,
     hoodRear: 0.55,
@@ -499,46 +613,68 @@ export function buildProceduralCar({
   );
   cabinMesh.castShadow = true;
   parts.cabin.add(cabinMesh);
-  // Windscreen — angled glass plane from roof front down to the cowl.
-  // rotation.z is POSITIVE: the box's local Y axis must point up-BACK
-  // (from cowl 0.52,1.00 to roof 0.18,1.40). Round 3 v1 used -0.72,
-  // which leaned the glass forward so it poked above the roofline.
-  const shield = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.5, 0.82), glassMat);
-  shield.position.set(0.35, 1.17, 0);
-  shield.rotation.z = 0.7;
+  // Windscreen — ROUND 4: genuinely CURVED glass, an arc sliver
+  // following the raked cabin front (sagitta 0.03). The round-3 flat
+  // box read as a pasted slab and poked above the roofline twice.
+  const sh = P.shield;
+  const shield = new THREE.Mesh(
+    extrude(arcSliverShape(sh.cx, sh.cy, sh.r, sh.r - 0.02, sh.a0, sh.a1), 0.82, 0.005, 2),
+    glassMat
+  );
   parts.cabin.add(shield);
-  // Side windows.
+  // Side windows, now with a chrome surround: a slightly larger chrome
+  // plate behind the glass reads as a framed window instead of a
+  // dark sticker on the slab.
   [-1, 1].forEach((side) => {
+    const zBase = side * (P.cabinDepth / 2 + P.cabinBevel);
+    const frame = new THREE.Mesh(
+      new THREE.BoxGeometry(1.0, 0.35, 0.008),
+      chromeMat
+    );
+    frame.position.set(-0.55, 1.24, zBase + side * 0.001);
+    parts.cabin.add(frame);
     const win = new THREE.Mesh(
       new THREE.BoxGeometry(0.95, 0.3, 0.015),
       glassMat
     );
-    win.position.set(-0.55, 1.24, side * (P.cabinDepth / 2 + P.cabinBevel + 0.002));
+    win.position.set(-0.55, 1.24, zBase + side * 0.004);
     parts.cabin.add(win);
   });
   group.add(parts.cabin);
 
-  // 3. Hood — thin bonnet panel following the bonnet line; lifts first.
+  // 3. Hood — thin bonnet skin following the bonnet CROWN (ROUND 4:
+  // the old flat parallelogram floated above the crown at the front
+  // and sank into it at the rear). hoodCurve traces the body bonnet
+  // +0.025 so the skin hugs the curve; lifts first.
   parts.hood = tag(new THREE.Group(), [0, 0, 0], [1.4, 1.8, 0], [0, 0, -0.18], 0);
-  const hoodShape = profileShape([
-    [P.hoodRear, P.hoodTop - 0.06],
-    [P.hoodFront, P.hoodTop - 0.14],
-    [P.hoodFront, P.hoodTop - 0.06],
-    [P.hoodRear, P.hoodTop + 0.02],
-  ]);
+  const hoodShape = profileShape(P.hoodCurve);
   const hoodPanel = new THREE.Mesh(extrude(hoodShape, 0.88, 0.02), bodyMat);
   hoodPanel.castShadow = true;
   parts.hood.add(hoodPanel);
-  const hoodSpine = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.04, 0.1), chromeMat);
-  hoodSpine.position.set(1.35, P.hoodTop + 0.03, 0);
+  // Chrome spine follows the bonnet crown's slope (a straight bar at
+  // a fixed height floated 0.09 above the skin at the nose).
+  const hoodSpine = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.04, 0.1), chromeMat);
+  hoodSpine.position.set(1.2, P.hoodTop + 0.005, 0);
+  hoodSpine.rotation.z = -0.06;
   parts.hood.add(hoodSpine);
-  // Hood side louvers — short chrome slits.
+  // Hood side louvers — short chrome slits, each placed ON the crown
+  // curve (fixed t along the hood's quadratic) so none of them sink
+  // into the bonnet or float above it.
+  const hc = P.hoodCurve;
+  const qAt = (t) => {
+    const u = 1 - t;
+    return [
+      u * u * hc[0][0] + 2 * u * t * hc[1][1] + t * t * hc[1][3],
+      u * u * hc[0][1] + 2 * u * t * hc[1][2] + t * t * hc[1][4],
+    ];
+  };
   [-1, 1].forEach((side) => {
-    for (let i = 0; i < 4; i++) {
+    [0.35, 0.5, 0.65, 0.8].forEach((t) => {
+      const [lx, ly] = qAt(t);
       const louver = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.015, 0.01), chromeMat);
-      louver.position.set(1.15 + i * 0.22, P.hoodTop - 0.05, side * 0.46);
+      louver.position.set(lx, ly + 0.008, side * 0.46);
       parts.hood.add(louver);
-    }
+    });
   });
   group.add(parts.hood);
 
@@ -726,20 +862,21 @@ export function buildProceduralCar({
   group.add(parts.exhaust);
 
   // 10. Tail lights with chrome bezels (rear view, Speed canvas) —
-  //     stay with the car. Plus a rear-mounted spare wheel: the
-  //     instant 1930s read from behind.
+  //     stay with the car. ROUND 4: real little lamp drums (cylinders
+  //     with depth) instead of flat circles pasted on the slab.
   const tailLights = [];
-  [[-2.36, 0.62, 0.52], [-2.36, 0.62, -0.52]].forEach((pos) => {
-    const tl = new THREE.Mesh(new THREE.CircleGeometry(0.12, 20), tailMat);
+  const tailGeo = new THREE.CylinderGeometry(0.11, 0.11, 0.07, 20);
+  tailGeo.rotateZ(Math.PI / 2);
+  [[-2.42, 0.62, 0.52], [-2.42, 0.62, -0.52]].forEach((pos) => {
+    const tl = new THREE.Mesh(tailGeo, tailMat);
     tl.position.set(...pos);
-    tl.rotation.y = -Math.PI / 2;
     tailLights.push(tl);
     group.add(tl);
     const bezel = new THREE.Mesh(
-      new THREE.TorusGeometry(0.13, 0.02, 8, 24),
+      new THREE.TorusGeometry(0.12, 0.022, 8, 24),
       chromeMat
     );
-    bezel.position.set(pos[0] - 0.01, pos[1], pos[2]);
+    bezel.position.set(pos[0] - 0.035, pos[1], pos[2]);
     bezel.rotation.y = Math.PI / 2;
     group.add(bezel);
   });
@@ -760,6 +897,14 @@ export function buildProceduralCar({
   spareCover.position.x = -0.13;
   spareCover.rotation.y = -Math.PI / 2;
   spare.add(spareCover);
+  // Chrome ring around the spare cover so the rear reads finished.
+  const spareRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.3, 0.02, 8, 40),
+    chromeMat
+  );
+  spareRing.position.x = -0.135;
+  spareRing.rotation.y = Math.PI / 2;
+  spare.add(spareRing);
   spare.position.set(-2.5, 0.78, 0);
   spare.castShadow = true;
   group.add(spare);

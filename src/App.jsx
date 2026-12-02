@@ -26,6 +26,8 @@ import Kobo from "./kobo/Kobo";
 import Noir from "./noir/Noir";
 import Grey from "./grey/Grey";
 import Chrome from "./chrome/Chrome";
+import Regnant from "./regnant/Regnant";
+import { REGNANT_IMAGES } from "./regnant/regnant-images.js";
 
 const sites = [
   {
@@ -115,6 +117,17 @@ const sites = [
     bg: "#0a0804",
     pages: "4 pages",
     img: "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/9a/Bugatti_57_S_Atlantic_Best_Of_Show_Chantily.jpg/1280px-Bugatti_57_S_Atlantic_Best_Of_Show_Chantily.jpg",
+  },
+  {
+    id: "regnant",
+    num: "09",
+    name: "REGNANT",
+    tag: "3D Visualization Studio",
+    desc: "Precision. Passion. Perfection. Blueprints become places you can feel — one render at a time.",
+    accent: "#d4af37",
+    bg: "#0f0f0f",
+    pages: "2 pages",
+    img: REGNANT_IMAGES.hero,
   },
 ];
 
@@ -367,6 +380,7 @@ function App() {
             {page === "noir" && <Noir />}
             {page === "grey" && <Grey />}
             {page === "chrome" && <Chrome />}
+            {page === "regnant" && <Regnant />}
           </motion.main>
         </AnimatePresence>
       </div>
@@ -386,7 +400,7 @@ function App() {
       <header className="home-top">
         <span className="home-logo">AI—SITES</span>
         <span className="home-top-note">
-          <Sparkles size={14} /> Eight original worlds. One app.
+          <Sparkles size={14} /> Nine original worlds. One app.
         </span>
       </header>
 
@@ -405,10 +419,10 @@ function App() {
         </motion.p>
         <h1>
           <span className="home-hero-line">
-            <AnimatedLine text="8 SITES." delay={0.1} play={preloaded} />
+            <AnimatedLine text="9 SITES." delay={0.1} play={preloaded} />
           </span>
           <span className="home-hero-line home-hero-line-outline">
-            <AnimatedLine text="8 WORLDS." delay={0.45} play={preloaded} />
+            <AnimatedLine text="9 WORLDS." delay={0.45} play={preloaded} />
           </span>
         </h1>
         <motion.p
@@ -418,8 +432,9 @@ function App() {
           transition={{ duration: 0.7, delay: 0.75 }}
         >
           Streetwear, perfume, space, iron, coffee, a design studio, a
-          polymer trading floor and a golden-age garage — each site has its
-          own language, motion and rules. Click one. Step inside.
+          polymer trading floor, a golden-age garage and a 3D visualization
+          studio — each site has its own language, motion and rules. Click
+          one. Step inside.
         </motion.p>
       </motion.section>
 

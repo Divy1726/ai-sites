@@ -13,6 +13,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
   applyStudioEnv,
   buildProceduralCar,
+  makeContactShadow,
   makeDust,
   makeFloor,
   makeLightPool,
@@ -124,25 +125,42 @@ function ThreeShell({ testId, fallback, className, setup }) {
 
       ro = new ResizeObserver(() => sizeRenderer(renderer, camera, container));
       ro.observe(container);
+      // ROUND 4 — DEFERRED SETUP. Round 3 ran setup() (car build +
+      // PMREM bake) for every canvas at MOUNT, so the CHROME home
+      // baked 4 envs at once and froze the main thread ~37–56s in
+      // the sandbox (and seconds on a real machine) — the click
+      // looked dead. Now setup runs only the first time the canvas
+      // actually scrolls into view; offscreen canvases cost nothing.
+      let api = null;
+      let setupDone = false;
+      const ensureSetup = () => {
+        if (setupDone || cancelled) return;
+        setupDone = true;
+        try {
+          api = setup({
+            container,
+            scene,
+            camera,
+            renderer,
+            mobile: isMobile(),
+            isVisible: () => visible,
+          });
+          extraDispose = api?.dispose || null;
+        } catch (e) {
+          setOffline(true);
+          container.dataset.webgl = "offline";
+        }
+      };
       io = new IntersectionObserver(
         (entries) => {
           entries.forEach((e) => {
             visible = e.isIntersecting;
+            if (visible) ensureSetup();
           });
         },
         { rootMargin: "200px" }
       );
       io.observe(container);
-
-      const api = setup({
-        container,
-        scene,
-        camera,
-        renderer,
-        mobile: isMobile(),
-        isVisible: () => visible,
-      });
-      extraDispose = api?.dispose || null;
 
       const clock = new THREE.Clock();
       let lastRender = 0;
@@ -259,19 +277,25 @@ export function HeroCanvas({ rainOn }) {
         scene.add(car.group);
         scene.add(makeFloor(80, 0x020202, 0.08));
         scene.add(makeLightPool(4.5));
+        scene.add(makeContactShadow());
 
         const dust = makeDust(mobile ? 150 : 400);
         scene.add(dust);
 
         const smokeGroup = new THREE.Group();
         smokeGroup.position.set(-2, 0.2, 0);
-        const smokeMat = new THREE.MeshBasicMaterial({
-          color: 0x111111,
-          transparent: true,
-          opacity: 0,
-        });
+        // ROUND 4 — each puff gets its OWN material. Round 3 shared
+        // one material across all 8 spheres, so the per-puff opacity
+        // write in update() overwrote the same material 8 times a
+        // frame: every puff faded in lockstep and they read as flat
+        // grey discs floating in the air.
         for (let i = 0; i < 8; i++) {
-          const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.25, 12, 12), smokeMat);
+          const mat = new THREE.MeshBasicMaterial({
+            color: 0x2a2a2a,
+            transparent: true,
+            opacity: 0,
+          });
+          const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.25, 12, 12), mat);
           mesh.userData = { offset: i * Math.PI * 0.25, speed: 0.6 + Math.random() * 0.4 };
           smokeGroup.add(mesh);
         }
@@ -296,7 +320,10 @@ export function HeroCanvas({ rainOn }) {
         // The dark studio env is what makes the body read black; the hero
         // is a wide shot, so boost the env so the chrome streaks read.
         scene.environmentIntensity = 1.6;
-        const underglow = new THREE.PointLight(0x8b0000, 0, 8);
+        // ROUND 4: the old RED underglow bled a thin red streak onto
+        // the floor under the car (visible in screenshots as a
+        // glitch). Warm gold, low and subtle.
+        const underglow = new THREE.PointLight(0xd4af37, 0, 8);
         underglow.position.set(0, 0.2, 0);
         scene.add(underglow);
         const shimmerLight = new THREE.PointLight(0xffffff, 0, 15);
@@ -315,10 +342,17 @@ export function HeroCanvas({ rainOn }) {
             const swoopT = smooth((performance.now() - swoopStart) / 4000);
             const mx = mouseRef.current.x * (mobile ? 0.5 : 1.5);
             const my = mouseRef.current.y * (mobile ? 0.2 : 0.5);
+            // ROUND 4 — the old orbit circled a full 360°, so for half
+            // of every minute the hero showed the car's REAR (its
+            // weakest angle: flat slab + spare disc) and the money
+            // shot was only momentary. Now the camera drifts in a
+            // gentle ping-pong inside the front hemisphere (azimuth
+            // 0.45–1.35 rad, front 3/4 ±26°) and NEVER goes behind.
+            const az = 0.9 + Math.sin(time * 0.12) * 0.45;
             const orbit = new THREE.Vector3(
-              Math.sin(time * 0.08) * 5.5 + mx,
-              1.2 + my + Math.sin(time * 0.2) * 0.2,
-              Math.cos(time * 0.08) * 5.5 + my
+              Math.sin(az) * 8.56 + mx,
+              1.9 + my + Math.sin(time * 0.2) * 0.2,
+              Math.cos(az) * 8.56 + my
             );
             const desired = endPos.clone().lerp(orbit, swoopT);
             const from = startPos.clone().lerp(endPos, swoopT);
@@ -328,7 +362,7 @@ export function HeroCanvas({ rainOn }) {
 
             keyLight.intensity += (8 - keyLight.intensity) * 0.01;
             rimLight.intensity += (9 - rimLight.intensity) * 0.01;
-            underglow.intensity = 2 + Math.sin(time * 2) * 0.5;
+            underglow.intensity = 0.8 + Math.sin(time * 2) * 0.2;
             shimmerLight.intensity += (3 - shimmerLight.intensity) * 0.01;
             shimmerLight.position.set(
               Math.sin(time * 0.5) * 6,
@@ -409,8 +443,15 @@ export function GarageCanvas({ car }) {
         });
         built.group.scale.set(1.25, 1.25, 1.25);
         scene.add(built.group);
-        scene.add(makeFloor(80, 0x010101, 0.15));
+        // ROUND 4: roughness 0.15 + metalness 0.55 made the floor a
+        // near-mirror — the key spotlight's specular highlight read as
+        // a floating white orb on the floor in the rear view. 0.45
+        // spreads it into a soft sheen; the contact shadow still reads.
+        scene.add(makeFloor(80, 0x010101, 0.45));
         scene.add(makeLightPool(5));
+        // Contact shadow scales with the car (1.25x).
+        const garageShadow = makeContactShadow(5.6 * 1.25, 2.6 * 1.25, 0.6);
+        scene.add(garageShadow);
 
         scene.add(new THREE.AmbientLight(0xffffff, 0.5));
         const keyLight = new THREE.SpotLight(0xffffff, 4);
@@ -420,9 +461,14 @@ export function GarageCanvas({ car }) {
         keyLight.castShadow = true;
         keyLight.shadow.mapSize.set(1024, 1024);
         scene.add(keyLight);
-        const fillLight = new THREE.DirectionalLight(0xffffff, 1.5);
+        const fillLight = new THREE.DirectionalLight(0xffffff, 2.0);
         fillLight.position.set(-5, 4, -5);
         scene.add(fillLight);
+        // ROUND 4: the garage is the showcase — the hero already runs
+        // environmentIntensity 1.6; the garage ran at the default 1.0,
+        // which left the black clearcoat paint reading flat black
+        // against the black floor. Same value as the hero.
+        scene.environmentIntensity = 1.6;
         const moodLight = new THREE.PointLight(
           new THREE.Color(carRef.current.accentColor),
           2,
@@ -600,6 +646,7 @@ export function AnatomyCanvas({ progress }) {
         scene.add(built.group);
         scene.add(makeFloor(100, 0x010101, 0.1));
         scene.add(makeLightPool(5));
+        scene.add(makeContactShadow());
 
         scene.add(new THREE.AmbientLight(0x0a0a0f, 0.5));
         const topSpot = new THREE.SpotLight(0xfff5e6, 8);
@@ -704,9 +751,13 @@ export function AnatomyCanvas({ progress }) {
             container.dataset.progress = p.toFixed(2);
             container.dataset.assembled =
               everExploded && overall < 0.01 ? "1" : "0";
-            // Whole exploded model rotates once while apart.
+            // ROUND 4 — the old code spun the whole exploded model a
+            // FULL 360°, so mid-explode the car showed its rear and
+            // the labels chased a spinning target: it read as a
+            // glitch, not a diagram. Now a gentle 57° turn that
+            // keeps the front 3/4 in view the whole time.
             built.group.rotation.y =
-              Math.min(1, Math.max(0, (p - 0.42) / 0.3)) * Math.PI * 2;
+              Math.min(1, Math.max(0, (p - 0.42) / 0.3)) * 1.0;
             // Camera: wide on approach, closer on explode, subtle push-in
             // as the parts snap back together.
             const camTarget = new THREE.Vector3().lerpVectors(
@@ -749,11 +800,15 @@ export function AnatomyCanvas({ progress }) {
               const behind = tmpV.z > 1;
               const px = (tmpV.x * 0.5 + 0.5) * w;
               const py = (-tmpV.y * 0.5 + 0.5) * h;
+              // ROUND 4: the old clamps (lx max w-190, ly min 8) let
+              // long labels ("ICONIC CHROME GRILLE") run past the
+              // frame's right edge and top labels sit half-clipped
+              // under the frame border. Keep every label fully inside.
               const lx = Math.min(
                 Math.max(8, px + lbl.dx),
-                w - 190
+                w - 240
               );
-              const ly = Math.min(Math.max(8, py + lbl.dy), h - 40);
+              const ly = Math.min(Math.max(30, py + lbl.dy), h - 40);
               placed.push({ lbl, behind, px, py, lx, ly });
             });
             placed.sort((a, b) => a.ly - b.ly);
@@ -908,9 +963,16 @@ export function SpeedCanvas({ progress, soundOn }) {
               camera.fov = fov;
               camera.updateProjectionMatrix();
             }
+            // ROUND 4 — the old shake was Math.random() every frame:
+            // at 30fps it read as stutter/glitch, not speed. Smooth
+            // layered sine noise instead.
             const shake = Math.max(0, (velocity - 0.2) * 0.04);
-            camera.position.x = baseCam.x + (Math.random() - 0.5) * shake;
-            camera.position.y = baseCam.y + (Math.random() - 0.5) * shake;
+            camera.position.x =
+              baseCam.x +
+              (Math.sin(time * 13.7) * 0.6 + Math.sin(time * 7.3) * 0.4) * shake;
+            camera.position.y =
+              baseCam.y +
+              (Math.sin(time * 11.1) * 0.6 + Math.sin(time * 5.9) * 0.4) * shake;
             camera.lookAt(0, 0.8, -10);
 
             lines.forEach((line) => {
@@ -978,6 +1040,9 @@ export function OutroCanvas({ progress }) {
         scene.add(built.group);
         scene.add(makeFloor(100, 0x000000, 0.1));
         scene.add(makeLightPool(5));
+        const outroShadow = makeContactShadow();
+        outroShadow.position.z = -2;
+        scene.add(outroShadow);
 
         const lSpot = new THREE.SpotLight(0xfff5e6, 3, 50, Math.PI / 5, 1.0, 1);
         lSpot.position.set(-0.6, 0.6, 0.3);
